@@ -50,5 +50,11 @@ namespace LethalAICrewmate
                 if (string.Equals(allowed, candidate, StringComparison.Ordinal)) return allowed;
             return DefaultRealtimeVoice;
         }
+
+        /// <summary>
+        /// Groq's free-tier decision model: supports tool calling and prompt caching, but not
+        /// parallel tool calls, so GroqDecisionClient makes at most one tool call per model turn.
+        /// </summary>
+        internal const string GroqChatModel = "openai/gpt-oss-20b";
     }
 }

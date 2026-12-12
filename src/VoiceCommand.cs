@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using UnityEngine;
 
 namespace LethalAICrewmate
@@ -28,29 +29,40 @@ namespace LethalAICrewmate
         {
             try
             {
-                if (Plugin.VoiceEnabled?.Value != true)
+                bool groqMode = Plugin.GroqVoiceMode?.Value == true;
+
+                if (!groqMode && Plugin.VoiceEnabled?.Value != true)
                     OpenAiRealtimeVoiceClient.AbortAllStreamingVoices();
+
                 if (_recording)
                 {
-                    if (Plugin.VoiceEnabled?.Value != true || !CrewmateSpawner.IsHost() ||
-                        !CrewmateSpawner.CanTalkToBuddy || !OpenAiSecrets.HasKey)
+                    bool stillValid = Plugin.VoiceEnabled?.Value == true && CrewmateSpawner.IsHost() &&
+                                       CrewmateSpawner.CanTalkToBuddy &&
+                                       (groqMode ? GroqSecrets.HasKey : OpenAiSecrets.HasKey);
+                    if (!stillValid)
                     {
                         AbortRecord("Voice capture stopped because Buddy is no longer available.");
                         return;
                     }
 
-                    FlushStreamingAudio(false);
+                    // Groq's REST endpoints have nothing to stream to mid-recording (unlike the
+                    // OpenAI Realtime WebSocket session) -- the whole clip is read and uploaded once,
+                    // after the key is released, so there is no per-tick flush in Groq mode.
+                    if (!groqMode) FlushStreamingAudio(false);
+
                     if (InputCompat.GetKeyUp(_recordingKey) ||
                         Time.unscaledTime - _startedAt >= Mathf.Clamp(Plugin.VoiceMaxSeconds?.Value ?? 6f, 1f, 12f))
                     {
                         _lastPttTime = Time.unscaledTime;
-                        EndRecordAndCommit();
+                        if (groqMode) EndRecordAndCommitGroq();
+                        else EndRecordAndCommit();
                     }
                     return;
                 }
 
+                bool hasKey = groqMode ? GroqSecrets.HasKey : OpenAiSecrets.HasKey;
                 if (Plugin.VoiceEnabled?.Value != true || !CrewmateSpawner.IsHost() ||
-                    !CrewmateSpawner.CanTalkToBuddy || !OpenAiSecrets.HasKey || IsTextInputFocused()) return;
+                    !CrewmateSpawner.CanTalkToBuddy || !hasKey || IsTextInputFocused()) return;
 
                 KeyCode primary = Plugin.VoiceKey?.Value ?? KeyCode.B;
                 KeyCode alternate = Plugin.VoiceAlternateKey?.Value ?? KeyCode.None;
@@ -59,7 +71,9 @@ namespace LethalAICrewmate
                 if (Time.unscaledTime - _lastPttTime < 0.35f) return;
 
                 _recordingKey = InputCompat.GetKeyDown(primary) ? primary : alternate;
-                BeginRecord(Mathf.Clamp(Plugin.VoiceMaxSeconds?.Value ?? 6f, 1f, 12f));
+                float maxSec = Mathf.Clamp(Plugin.VoiceMaxSeconds?.Value ?? 6f, 1f, 12f);
+                if (groqMode) BeginRecordGroq(maxSec);
+                else BeginRecord(maxSec);
             }
             catch (Exception ex)
             {
@@ -127,6 +141,174 @@ namespace LethalAICrewmate
                 Plugin.Log?.LogError("BeginRecord: " + ex);
                 AbortRecord(null);
             }
+        }
+
+        private static void BeginRecordGroq(float maxSec)
+        {
+            try
+            {
+                LlmClient.NotePlayerInteraction();
+
+                try
+                {
+                    if (!string.IsNullOrEmpty(_micDevice) || _clip != null) Microphone.End(_micDevice);
+                }
+                catch { }
+
+                _micDevice = MicrophoneCapture.ResolveConfiguredDevice();
+                VoiceCoexistence.BeginBuddyCapture(_micDevice);
+                int length = Mathf.Clamp(Mathf.CeilToInt(maxSec) + 1, 2, 13);
+                _clip = Microphone.Start(_micDevice, false, length, RequestedSampleRate);
+                if (_clip == null)
+                {
+                    VoiceCoexistence.EndBuddyCapture();
+                    MaybeHint("Microphone failed to start.");
+                    return;
+                }
+
+                _recording = true;
+                _startedAt = Time.unscaledTime;
+                Plugin.Log?.LogInfo("GROQ-VOICE PTT recording started.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogError("BeginRecordGroq: " + ex);
+                AbortRecord(null);
+            }
+        }
+
+        /// <summary>
+        /// Groq's STT/decision/TTS endpoints are plain request/response REST calls, not a persistent
+        /// session, so (unlike EndRecordAndCommit's live-streamed OpenAI path) the whole clip is read
+        /// out of the AudioClip in one shot here, then handed to RunGroqVoiceTurn as a background
+        /// coroutine so releasing the push-to-talk key never blocks a frame.
+        /// </summary>
+        private static void EndRecordAndCommitGroq()
+        {
+            if (!_recording) return;
+            try
+            {
+                float duration = Time.unscaledTime - _startedAt;
+                int position = Microphone.GetPosition(_micDevice);
+                try { Microphone.End(_micDevice); } catch { }
+                VoiceCoexistence.EndBuddyCapture();
+
+                if (_clip == null || position < RequestedSampleRate / 5 || duration < 0.35f)
+                {
+                    Plugin.Log?.LogInfo("GROQ-VOICE capture too short; discarded.");
+                    CleanupCapture();
+                    return;
+                }
+
+                int channels = Mathf.Max(1, _clip.channels);
+                var interleaved = new float[position * channels];
+                if (!_clip.GetData(interleaved, 0))
+                {
+                    Plugin.Log?.LogWarning("GROQ-VOICE: failed reading captured clip data.");
+                    CleanupCapture();
+                    return;
+                }
+
+                var mono = new float[position];
+                double squares = 0d;
+                for (int i = 0; i < position; i++)
+                {
+                    float sum = 0f;
+                    for (int c = 0; c < channels; c++) sum += interleaved[i * channels + c];
+                    mono[i] = sum / channels;
+                    squares += mono[i] * mono[i];
+                }
+                float rms = (float)Math.Sqrt(squares / Math.Max(1, position));
+
+                int playerId = 0;
+                string playerName = "Player";
+                var local = StartOfRound.Instance?.localPlayerController;
+                if (local != null)
+                {
+                    playerId = (int)local.playerClientId;
+                    playerName = local.playerUsername ?? "Player";
+                }
+
+                var host = Plugin.Host;
+                CleanupCapture();
+
+                if (!VoiceSignalMath.HasUsableSignal(rms))
+                {
+                    Plugin.Log?.LogInfo($"GROQ-VOICE capture contained no usable signal (rms={rms:F5}).");
+                    MaybeHint("Buddy heard silence. Set Voice.InputDevice if Windows chose the wrong mic.");
+                    return;
+                }
+
+                if (host == null)
+                {
+                    Plugin.Log?.LogWarning("GROQ-VOICE: Plugin.Host is unavailable, cannot run the Groq voice turn.");
+                    return;
+                }
+
+                Plugin.Log?.LogInfo($"GROQ-VOICE committed capture duration={duration:F2}s samples={position} rms={rms:F5}");
+                host.StartCoroutine(RunGroqVoiceTurn(mono, RequestedSampleRate, playerId, playerName));
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogError("EndRecordAndCommitGroq: " + ex);
+                CleanupCapture();
+            }
+        }
+
+        private static IEnumerator RunGroqVoiceTurn(float[] monoSamples, int sampleRate, int playerId, string playerName)
+        {
+            string transcript = null;
+            yield return GroqSpeechClient.TranscribeAsync(monoSamples, sampleRate, r => transcript = r);
+
+            if (string.IsNullOrWhiteSpace(transcript))
+            {
+                Plugin.Log?.LogInfo("GROQ-VOICE: empty/failed transcript, ending turn.");
+                yield break;
+            }
+            Plugin.Log?.LogInfo($"GROQ-VOICE transcript: {transcript}");
+
+            // Voice push-to-talk is always a direct address, same as the OpenAI Realtime path.
+            BuddySocialIntelligence.NoteSpeech(playerId, playerName, true);
+            BuddyRelationships.NoteAddressing(playerName);
+
+            string reply = null;
+            yield return GroqDecisionClient.DecideAsync(playerName, playerId, transcript, r => reply = r);
+
+            if (string.IsNullOrWhiteSpace(reply))
+            {
+                Plugin.Log?.LogInfo("GROQ-VOICE: no spoken reply produced for this turn.");
+                yield break;
+            }
+
+            try { HUDManager.Instance.AddChatMessage(reply, Plugin.CrewmateName?.Value ?? "Buddy"); }
+            catch (Exception ex) { Plugin.Log?.LogWarning($"GROQ-VOICE caption display: {ex.Message}"); }
+
+            BuddyConversationMemory.Remember(playerName, transcript, reply);
+
+            byte[] pcm = null;
+            int outSampleRate = 0;
+            yield return GroqSpeechClient.SynthesizeAsync(reply, (p, sr) => { pcm = p; outSampleRate = sr; });
+
+            if (pcm == null || pcm.Length == 0)
+            {
+                Plugin.Log?.LogWarning("GROQ-VOICE: TTS produced no audio; reply was shown as text only.");
+                yield break;
+            }
+
+            Vector3 pos = ResolveBuddySpeechPosition();
+            BuddyNetworkAudio.QueueHostPcm16(pcm, outSampleRate, pos);
+            Plugin.Log?.LogInfo($"GROQ-VOICE playback queued: pcmBytes={pcm.Length} sampleRate={outSampleRate}");
+        }
+
+        private static Vector3 ResolveBuddySpeechPosition()
+        {
+            try
+            {
+                var primary = CrewmateRegistry.GetPrimary();
+                if (primary?.Enemy != null) return primary.Enemy.transform.position + Vector3.up * 1.6f;
+            }
+            catch { }
+            return Vector3.zero;
         }
 
         private static void FlushStreamingAudio(bool flushTail)

@@ -44,6 +44,8 @@ public const string ModVersion = "5.1.5";
         internal static ConfigEntry<string> VoiceInputDevice;
         internal static ConfigEntry<string> RealtimeVoiceName;
         internal static ConfigEntry<string> ReasoningEffort;
+        internal static ConfigEntry<bool> GroqTestViaTypedChat;
+        internal static ConfigEntry<bool> GroqVoiceMode;
         internal static ConfigEntry<bool> SaveResponses;
         internal static ConfigEntry<bool> SavePromptContext;
         internal static ConfigEntry<int> ConfigRevision;
@@ -207,6 +209,18 @@ public const string ModVersion = "5.1.5";
                 "How hard Buddy thinks before answering. Valid values: " + string.Join(", ", BuddyAiArchitecture.ReasoningEfforts) +
                 ". Lower is faster and cheaper; higher gives better judgement on tool requests but a longer pause before he speaks. " +
                 "Host-only, and it applies from the next spoken reply.");
+            GroqTestViaTypedChat = Config.Bind("AI", "GroqTestViaTypedChat", false,
+                "TEMPORARY test hook while the Groq decision brain is being built: when true and a Groq key is set " +
+                "(LETHAL_AI_GROQ_API_KEY environment variable), typed chat that addresses Buddy is routed through " +
+                "GroqDecisionClient instead of being ignored, and the reply is posted back as a chat message. " +
+                "Off by default -- normal push-to-talk voice behaviour is unaffected either way. This will be " +
+                "replaced once Groq speech-to-text makes typed chat unnecessary for testing.");
+            GroqVoiceMode = Config.Bind("AI", "GroqVoiceMode", false,
+                "When true, the push-to-talk voice key (Voice.PushToTalkKey) runs entirely on Groq instead of " +
+                "OpenAI Realtime: your recorded speech is transcribed by Groq Whisper, decided on by " +
+                "GroqDecisionClient, and spoken back via Groq's playai-tts voice. Requires a Groq key " +
+                "(LETHAL_AI_GROQ_API_KEY) and that you have accepted the playai-tts model terms at " +
+                "console.groq.com at least once. Off by default -- push-to-talk uses OpenAI Realtime as before.");
             SaveResponses = Config.Bind("Logging", "SaveResponses", false,
                 "Opt-in host-only journal of Buddy voice turns, replies, observations and tool results at BepInEx/LethalAICrewmate-responses.log. Voice audio is not separately transcribed into the journal. Enable only with the crew's informed consent.");
             SavePromptContext = Config.Bind("Logging", "SavePromptContext", false,

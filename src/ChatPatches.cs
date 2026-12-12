@@ -43,6 +43,9 @@ namespace LethalAICrewmate
 
     public static class ChatObserver
     {
+        private static int _lastGroqPlayerId = -1;
+        private static string _lastGroqMessage;
+        private static float _lastGroqTime = -999f;
 
         public static void OnServerChat(string chatMessage, int playerId)
         {
@@ -69,6 +72,54 @@ namespace LethalAICrewmate
                                  lower.Contains("buddy");
                 BuddySocialIntelligence.NoteSpeech(playerId, speakerName, addressed);
                 if (addressed) BuddyRelationships.NoteAddressing(speakerName);
+
+                // TEMPORARY: see Plugin.GroqTestViaTypedChat. Only fires when explicitly addressed,
+                // so it never duplicates the ordinary bookkeeping above for passing chat.
+                // Hosted on Plugin.Host (not Plugin.Instance) to match every other coroutine in this
+                // codebase (CrewmateSpawner, BuddySettingsMenu) -- Plugin.Instance's own GameObject does
+                // not reliably survive past the first few seconds after startup.
+                if (addressed && Plugin.GroqTestViaTypedChat?.Value == true)
+                {
+                    // Two Harmony patches call OnServerChat for the same message on purpose
+                    // (belt-and-suspenders chat bookkeeping -- see the patch classes below), so this
+                    // block alone would fire the Groq request two or three times per typed message.
+                    // Skip repeats of the same (playerId, text) seen in the last second so exactly
+                    // one Groq call goes out per actual message, without touching the bookkeeping above.
+                    bool isDuplicate = playerId == _lastGroqPlayerId &&
+                                       string.Equals(msg, _lastGroqMessage, StringComparison.Ordinal) &&
+                                       (Time.unscaledTime - _lastGroqTime) < 1f;
+
+                    if (isDuplicate)
+                    {
+                        Plugin.Log?.LogInfo("GROQ-FLOW gate: skipped duplicate (same playerId+message within 1s).");
+                        return;
+                    }
+                    _lastGroqPlayerId = playerId;
+                    _lastGroqMessage = msg;
+                    _lastGroqTime = Time.unscaledTime;
+
+                    bool hasKey = GroqSecrets.HasKey;
+                    var host = Plugin.Host;
+                    bool hostNullUnity = host == null;
+                    bool hostNullRaw = object.ReferenceEquals(host, null);
+                    Plugin.Log?.LogInfo($"GROQ-FLOW gate: addressed=True flag=True hasKey={hasKey} keyLen={GroqSecrets.CurrentKey?.Length ?? -1} hostNullUnity={hostNullUnity} hostNullRaw={hostNullRaw}");
+
+                    if (hasKey && !hostNullUnity)
+                    {
+                        Plugin.Log?.LogInfo("GROQ-FLOW gate: starting DecideAsync coroutine on Plugin.Host.");
+                        host.StartCoroutine(GroqDecisionClient.DecideAsync(speakerName, playerId, msg, reply =>
+                        {
+                            Plugin.Log?.LogInfo($"GROQ-FLOW onComplete: reply={(string.IsNullOrWhiteSpace(reply) ? "(null/empty)" : reply)}");
+                            if (string.IsNullOrWhiteSpace(reply)) return;
+                            try
+                            {
+                                HUDManager.Instance.AddChatMessage(reply, Plugin.CrewmateName?.Value ?? "Buddy");
+                                Plugin.Log?.LogInfo("GROQ-FLOW onComplete: AddChatMessage succeeded.");
+                            }
+                            catch (Exception ex) { Plugin.Log?.LogWarning($"Groq test reply display: {ex.Message}"); }
+                        }));
+                    }
+                }
             }
             catch (Exception ex)
             {

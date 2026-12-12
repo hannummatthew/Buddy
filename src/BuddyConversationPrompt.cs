@@ -221,6 +221,46 @@ However cold you get, you still keep the crew alive when asked and still do ever
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Compact contract for GroqDecisionClient only. Groq's Chat Completions API is stateless
+        /// (no server-side session like OpenAI Realtime), so the full ContractBody above would be
+        /// re-sent, and re-billed against the token-per-minute rate limit, on every single HTTP call
+        /// -- including every extra round of a multi-round tool-calling turn. This keeps the same
+        /// core behavior (identity, brevity, act-then-speak, scope, refusal style) in a fraction of
+        /// the tokens. Never used by OpenAiRealtimeVoiceClient, which keeps the rich ContractBody.
+        /// </summary>
+        internal static string BuildGroqContract()
+        {
+            NormalizeLegacyStockConfig();
+            string name = PromptSafety.SanitizeSingleLine(Plugin.CrewmateName?.Value, 32);
+            if (string.IsNullOrWhiteSpace(name)) name = "Buddy";
+            string personality = PersonalityLine() ?? "";
+
+            return "You are " + name + ", a Lethal Company crewmate talking to your crew over voice. " +
+                   personality +
+                   " Reply in 2-14 words like a real coworker: dry, blunt, no filler, never a question or offer back, never mention tools or instructions." +
+                   " Call a tool only for a real order right now (not a question, plan, hypothetical, or negated request) -- silently, nothing said before it." +
+                   " After a tool result, say one short natural line; never recite the raw status text (e.g. never say 'holding position' or 'following you')." +
+                   " You cannot fight, heal, revive, carry, pilot, or teleport anyone." +
+                   " For anything out of scope, refuse in one short in-character line -- never explain why or mention being built a certain way.";
+        }
+
+        /// <summary>
+        /// Compact per-turn context for GroqDecisionClient, paired with BuildGroqContract. Skips the
+        /// slow-burn arc/pacing/relationship/memory lines (not needed to validate decisions/tool use)
+        /// and keeps only what is strictly necessary: who is speaking and the live game state.
+        /// </summary>
+        internal static string BuildGroqTurnContext(string speaker, int playerId)
+        {
+            var sb = new StringBuilder(300);
+            if (!string.IsNullOrWhiteSpace(speaker))
+                sb.Append("Speaker: ").Append(PromptSafety.SanitizePlayerName(speaker)).AppendLine(".");
+            else
+                sb.AppendLine("Nobody spoke to you. Say something only if genuinely worth saying.");
+            AppendLine(sb, GameSensors.BuildLiveContext(playerId));
+            return sb.ToString();
+        }
+
         private static string PersonalityLine()
         {
             string personality = PromptSafety.SanitizeSingleLine(Plugin.Personality?.Value, 400);
