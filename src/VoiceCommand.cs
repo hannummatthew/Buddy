@@ -283,6 +283,7 @@ namespace LethalAICrewmate
             try { HUDManager.Instance.AddChatMessage(reply, Plugin.CrewmateName?.Value ?? "Buddy"); }
             catch (Exception ex) { Plugin.Log?.LogWarning($"GROQ-VOICE caption display: {ex.Message}"); }
 
+            LlmClient.NoteBuddyLine();
             BuddyConversationMemory.Remember(playerName, transcript, reply);
 
             byte[] pcm = null;
@@ -300,7 +301,7 @@ namespace LethalAICrewmate
             Plugin.Log?.LogInfo($"GROQ-VOICE playback queued: pcmBytes={pcm.Length} sampleRate={outSampleRate}");
         }
 
-        private static Vector3 ResolveBuddySpeechPosition()
+        internal static Vector3 ResolveBuddySpeechPosition()
         {
             try
             {

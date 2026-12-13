@@ -218,8 +218,8 @@ public const string ModVersion = "5.1.5";
             GroqVoiceMode = Config.Bind("AI", "GroqVoiceMode", false,
                 "When true, the push-to-talk voice key (Voice.PushToTalkKey) runs entirely on Groq instead of " +
                 "OpenAI Realtime: your recorded speech is transcribed by Groq Whisper, decided on by " +
-                "GroqDecisionClient, and spoken back via Groq's playai-tts voice. Requires a Groq key " +
-                "(LETHAL_AI_GROQ_API_KEY) and that you have accepted the playai-tts model terms at " +
+                "GroqDecisionClient, and spoken back via Groq's Orpheus TTS voice. Requires a Groq key " +
+                "(LETHAL_AI_GROQ_API_KEY) and that you have accepted the canopylabs/orpheus-v1-english model terms at " +
                 "console.groq.com at least once. Off by default -- push-to-talk uses OpenAI Realtime as before.");
             SaveResponses = Config.Bind("Logging", "SaveResponses", false,
                 "Opt-in host-only journal of Buddy voice turns, replies, observations and tool results at BepInEx/LethalAICrewmate-responses.log. Voice audio is not separately transcribed into the journal. Enable only with the crew's informed consent.");

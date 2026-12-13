@@ -32,16 +32,16 @@ namespace LethalAICrewmate
         // with the main disambiguation guidance ("only on a direct order right now") moved once into
         // BuddyConversationPrompt.BuildGroqContract instead of being repeated per tool.
         private const string ToolDefinitionsJson =
-            "{\"type\":\"function\",\"function\":{\"name\":\"move_buddy\",\"description\":\"Move Buddy on a direct order right now.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"follow\",\"stay\",\"return_to_ship\",\"fetch_scrap\",\"scout_ahead\"]},\"distance_metres\":{\"type\":\"number\"},\"bring_to_player\":{\"type\":\"boolean\"},\"item_name\":{\"type\":\"string\"}},\"required\":[\"action\"]}}},\n" +
+            "{\"type\":\"function\",\"function\":{\"name\":\"move_buddy\",\"description\":\"Move Buddy on a direct order right now. fetch_scrap = walk over and bring back a real nearby item; use this for pick up/grab/take, never spawn_item.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"follow\",\"stay\",\"return_to_ship\",\"fetch_scrap\",\"scout_ahead\"]},\"distance_metres\":{\"type\":\"number\"},\"bring_to_player\":{\"type\":\"boolean\"},\"item_name\":{\"type\":\"string\"}},\"required\":[\"action\"]}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"get_ship_status\",\"description\":\"Read time, credits, quota, moon, weather, crew or scrap status.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}}}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"list_moons\",\"description\":\"List available moons.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"show_store\",\"description\":\"Read the store and credits.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"route_moon\",\"description\":\"Route the ship to a named moon.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"moon\":{\"type\":\"string\"}},\"required\":[\"moon\"]}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"buy_item\",\"description\":\"Buy a store item on an explicit buy/purchase request. Never for pleading (use spawn_item).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"quantity\":{\"type\":\"integer\"}},\"required\":[\"item\"]}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"control_facility_object\",\"description\":\"Open/close a coded door, turret or landmine. The code is the object\'s number.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"door\",\"turret\",\"landmine\"]},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"kind\",\"enabled\"]}}},\n" +
-            "{\"type\":\"function\",\"function\":{\"name\":\"set_hangar_doors\",\"description\":\"Open or close the hangar doors.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"open\":{\"type\":\"boolean\"}},\"required\":[\"open\"]}}},\n" +
+            "{\"type\":\"function\",\"function\":{\"name\":\"set_hangar_doors\",\"description\":\"Open or close the ship/hangar main door -- this IS what the ship door, launching, and taking off mean.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"open\":{\"type\":\"boolean\"}},\"required\":[\"open\"]}}},\n" +
             "{\"type\":\"function\",\"function\":{\"name\":\"set_ship_lights\",\"description\":\"Turn ship lights on or off.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"on\":{\"type\":\"boolean\"}},\"required\":[\"on\"]}}},\n" +
-            "{\"type\":\"function\",\"function\":{\"name\":\"spawn_item\",\"description\":\"Put an item in the speaker\'s hands only if they genuinely plead/say please. Free, unlike buy_item.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"quantity\":{\"type\":\"integer\"}},\"required\":[\"item\"]}}}";
+            "{\"type\":\"function\",\"function\":{\"name\":\"spawn_item\",\"description\":\"Materializes a NEW item from nothing, only for an actual plea with please/begging. Never for pick up/grab/take an existing item -- that is move_buddy fetch_scrap.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"item\":{\"type\":\"string\"},\"quantity\":{\"type\":\"integer\"}},\"required\":[\"item\"]}}}";
 
         /// <summary>
         /// Runs one full turn: builds the contract + turn context, asks Groq to decide, executes
@@ -63,11 +63,18 @@ namespace LethalAICrewmate
 
             string contract = BuddyConversationPrompt.BuildGroqContract();
             string turnContext = BuddyConversationPrompt.BuildGroqTurnContext(speaker, playerId);
+            // An observation turn (speaker == null, e.g. autonomous ambient chatter or a danger
+            // callout) already has its own framing baked into spokenText ("[Observation] ...") by
+            // LlmClient; wrapping it in "Speaker said" too would contradict BuildGroqTurnContext's
+            // own "Nobody spoke to you" line for that same turn.
             string userContent = string.IsNullOrWhiteSpace(spokenText)
                 ? turnContext
-                : turnContext + "\nSpeaker said: \"" + spokenText + "\"";
+                : turnContext + (string.IsNullOrWhiteSpace(speaker)
+                    ? "\n" + spokenText
+                    : "\nSpeaker said: \"" + spokenText + "\"");
 
             var history = new StringBuilder();
+            bool anyToolCalled = false;
 
             for (int round = 0; round < MaxToolRounds; round++)
             {
@@ -88,6 +95,15 @@ namespace LethalAICrewmate
                 if (!TryExtractToolCall(response, out string toolName, out string toolCallId, out string toolArgs))
                 {
                     string finalReply = ExtractContent(response);
+                    // gpt-oss-20b occasionally returns an empty content string right after a tool
+                    // round instead of a one-line confirmation. Silence there reads as "did nothing
+                    // happen?" even though the action already went through, so fall back to a short
+                    // generic line rather than passing blank through to onComplete.
+                    if (string.IsNullOrWhiteSpace(finalReply) && anyToolCalled)
+                    {
+                        finalReply = "Done.";
+                        Plugin.Log?.LogInfo($"GROQ-FLOW round={round} empty content after tool call -> substituting fallback reply.");
+                    }
                     Plugin.Log?.LogInfo($"GROQ-FLOW round={round} no tool call -> final reply: {Truncate(finalReply, 200) ?? "(null)"}");
                     onComplete?.Invoke(finalReply);
                     yield break;
@@ -95,6 +111,7 @@ namespace LethalAICrewmate
 
                 Plugin.Log?.LogInfo($"GROQ-FLOW round={round} tool call extracted: name={toolName} callId={toolCallId} args={Truncate(toolArgs, 200)}");
 
+                anyToolCalled = true;
                 string toolResult = BuddyRealtimeTools.Execute(toolName, toolArgs, playerId);
                 Plugin.Log?.LogInfo("Groq tool " + toolName + " -> " + toolResult);
 

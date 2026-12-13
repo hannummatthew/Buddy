@@ -133,7 +133,7 @@ namespace LethalAICrewmate
 
         private static void TrySpeak()
         {
-            if (_pending == null || !LlmClient.HasApiKey) return;
+            if (_pending == null || !LlmClient.CanSpeakAutonomously) return;
             float now = Time.unscaledTime;
             if (!LastEventAt.TryGetValue(_pending.Kind, out float sameEventAt))
                 sameEventAt = -999f;

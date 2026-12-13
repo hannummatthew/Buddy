@@ -461,8 +461,42 @@ namespace LethalAICrewmate
                 if (dropItem && data.HeldItem != null)
                     DropHeldItem(data, shipPos);
                 CrewmateRegistry.SetState(data, CrewmateState.FollowOwner);
+
+                // He just arrived at the ship; whoever he's about to follow was very likely still
+                // inside while he delivered, so this is usually the exact same disconnected-area
+                // situation as above, just in reverse. SyncAreaWithOwner (TickFollow) does detect
+                // this on its own next tick, but its own rebuild-then-teleport escalation is slower
+                // than BuddyMovementWatchdog's generic stall timer, which keeps winning the race --
+                // in practice that meant a further ~22s stuck doing nothing every single delivery,
+                // right after the one above. Cross now instead of leaving it to that race.
+                var followTarget = GetFollowTarget(data);
+                if (followTarget != null)
+                {
+                    bool ownerOutside = !followTarget.isInsideFactory && !followTarget.isInHangarShipRoom;
+                    bool buddyOutside = enemy.isOutside;
+                    bool buddyInShip = IsInsideShip(enemy.transform.position);
+                    bool mismatch = (followTarget.isInsideFactory && (buddyOutside || buddyInShip)) ||
+                                    (followTarget.isInHangarShipRoom && !buddyInShip) ||
+                                    (!followTarget.isInsideFactory && !followTarget.isInHangarShipRoom && !buddyOutside);
+                    if (mismatch)
+                        TeleportBesidePlayer(enemy, followTarget, ownerOutside);
+                }
                 return;
             }
+
+            // The ship lives on the exterior/ship-room NavMesh; the facility interior is a
+            // separate, disconnected NavMesh with no walkable path between the two (only
+            // EntranceTeleport crosses that boundary). A plain MoveTo() here used to silently
+            // go nowhere for the full ~22s BuddyMovementWatchdog takes to notice and bail out via
+            // RecoverStalled's own TeleportToPosition call -- every single scrap delivery picked
+            // up while inside was paying that full stall before being rescued by the exact same
+            // teleport this performs proactively instead.
+            if (!enemy.isOutside && !IsInsideShip(enemy.transform.position))
+            {
+                TeleportToPosition(data, shipPos, false, "return-to-ship area crossing");
+                return;
+            }
+
             MoveTo(enemy, shipPos);
         }
 
@@ -498,6 +532,25 @@ namespace LethalAICrewmate
             float dist = Vector3.Distance(enemy.transform.position, data.FetchTarget.transform.position);
             if (dist <= PickupRange)
             {
+                PickUpItem(data, data.FetchTarget);
+                data.FetchTarget = null;
+                return;
+            }
+
+            // Some items (the Apparatus is a known case) spawn partly embedded in wall geometry,
+            // so the closest point the NavMeshAgent can actually reach stays farther than
+            // PickupRange from the item's raw transform position. Without this, Buddy arrives,
+            // the agent reports itself stopped at its destination, and TickFetchScrap just
+            // re-issues the same already-reached MoveTo every tick forever -- zero net position
+            // change, which is exactly what trips BuddyMovementWatchdog's stall detector and gets
+            // him emergency-teleported back to the ship a few seconds later. If the agent has
+            // genuinely arrived (no path pending, within its own stopping distance) and still
+            // can't get closer, treat "as close as geometry allows" as good enough.
+            bool arrived = enemy.agent != null && enemy.agent.isOnNavMesh &&
+                           !enemy.agent.pathPending && enemy.agent.remainingDistance <= enemy.agent.stoppingDistance + 0.1f;
+            if (arrived && dist <= PickupRange * 3f)
+            {
+                Plugin.Log?.LogInfo($"Buddy fetch: picking up '{data.FetchTarget.itemProperties?.itemName}' from {dist:F2}m (geometry-limited approach, agent arrived at {PickupRange:F1}m+ stand-off).");
                 PickUpItem(data, data.FetchTarget);
                 data.FetchTarget = null;
                 return;
@@ -1356,6 +1409,15 @@ namespace LethalAICrewmate
                     ApplyMovementState(data, movement.Kind);
                     return "ok: state=returning_to_ship";
                 case BuddyMovementActionKind.FetchScrap:
+                    // Already holding something: re-running the fetch search here would pick a
+                    // DIFFERENT loose item of the same name (the one actually held is no longer
+                    // "loose") and switch state out from under TickFetchScrap's own
+                    // "already holding -> go deliver" check, derailing a walk that was already
+                    // happening correctly. A repeated/redundant "take it back"-style order while
+                    // already carrying something is a no-op: he's already on his way.
+                    if (data.HeldItem != null)
+                        return "ok: state=already_holding item='" + (data.HeldItem.itemProperties?.itemName ?? "scrap") +
+                               "' delivering_to=" + (data.DeliverFetchToOwner ? "requesting_player" : "ship");
                     data.Owner = requester ?? data.Owner;
                     data.DeliverFetchToOwner = movement.DeliverToRequester;
                     data.FetchItemFilter = string.IsNullOrWhiteSpace(movement.FetchItemName) ? null : movement.FetchItemName.Trim();
